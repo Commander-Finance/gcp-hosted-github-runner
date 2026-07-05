@@ -1398,7 +1398,7 @@ func (s *Autoscaler) CreateCallbackTaskWithToken(ctx context.Context, kind strin
 					return fmt.Errorf("callback budget exhausted for %s job Id %d: %w", kind, job.Id, err)
 				}
 			}
-			return fmt.Errorf("cloudtasks.CreateTask failed for job Id %d: %v", job.Id, err)
+			return fmt.Errorf("cloudtasks.CreateTask failed for job Id %d: %w", job.Id, err)
 		} else {
 			log.Infof("Created callback for job %d", job.Id)
 			return nil
