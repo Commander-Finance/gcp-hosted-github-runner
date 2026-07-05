@@ -1385,8 +1385,17 @@ func (s *Autoscaler) CreateCallbackTaskWithToken(ctx context.Context, kind strin
 				if _, getErr := client.GetTask(ctx, &taskspb.GetTaskRequest{Name: name}); getErr == nil {
 					log.Infof("Cloud task callback for job Id %d already queued (%s) - not duplicating", job.Id, name)
 					return nil
-				} else if IsNotFound(getErr) && retryCount < maxTaskRetryCount {
-					return sendAndRetry(retryCount + 1)
+				} else if IsNotFound(getErr) {
+					if retryCount < maxTaskRetryCount {
+						return sendAndRetry(retryCount + 1)
+					}
+					// Every suffix (0..maxTaskRetryCount) is tombstoned: this job id has
+					// consumed its whole callback budget (e.g. repeated SPOT-preemption
+					// recreates). The drop is the intended loop cap, but it must be loud -
+					// from the job's perspective the runner silently stops coming back.
+					// The "callback budget exhausted" prefix feeds a log-based metric.
+					log.Errorf("Callback budget exhausted for %s job Id %d - dropping enqueue after %d tombstoned suffixes", kind, job.Id, maxTaskRetryCount+1)
+					return fmt.Errorf("callback budget exhausted for %s job Id %d: %v", kind, job.Id, err)
 				}
 			}
 			return fmt.Errorf("cloudtasks.CreateTask failed for job Id %d: %v", job.Id, err)
