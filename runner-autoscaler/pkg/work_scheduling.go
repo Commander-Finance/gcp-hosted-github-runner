@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 
@@ -181,6 +182,134 @@ func (s *Autoscaler) offlineExpired(r lifecycleRecord) bool {
 
 var errRunnerLookupMissing = errors.New("runner lookup requires inventory verification")
 
+// errRunnerBusy reports that GitHub refused to remove a runner registration
+// because the runner is running a job.
+var errRunnerBusy = errors.New("runner is running a job")
+
+// reclaimReason names why a runner's VM may be deleted given its registration
+// reading, or returns "" when the VM must be kept.
+func (s *Autoscaler) reclaimReason(registration runnerRegistration, r lifecycleRecord) string {
+	switch {
+	case registration == runnerGone:
+		return "gone"
+	case r.Terminal && registration != runnerBusy:
+		return "terminal"
+	case registration == runnerOffline && s.offlineExpired(r):
+		return "offline-expired"
+	}
+	return ""
+}
+
+// deregisterAndDelete deletes the VM of a runner judged reclaimable from a
+// registration reading. That reading can be seconds stale, because GitHub assigns
+// any queued job to any idle runner with matching labels. Removing the registration
+// first lets GitHub decide: it refuses to remove a runner that is running a job.
+// It reports false, with no error, when GitHub refused.
+func (s *Autoscaler) deregisterAndDelete(ctx context.Context, src Source, name string, registration runnerRegistration, reason, site string) (bool, error) {
+	fields := log.Fields{"instance": name, "reason": reason, "site": site}
+	if registration != runnerGone {
+		remove := s.removeRunnerFn
+		if remove == nil {
+			remove = s.removeRunner
+		}
+		if err := remove(ctx, src, name); errors.Is(err, errRunnerBusy) {
+			log.WithFields(fields).Infof("Kept runner %s: GitHub reports it is running a job", name)
+			return false, nil
+		} else if err != nil {
+			log.WithFields(fields).Warnf("Kept runner %s: could not remove its registration: %v", name, err)
+			return false, err
+		}
+	}
+	if err := s.DeleteInstance(ctx, name); err != nil {
+		return false, err
+	}
+	log.WithFields(fields).Infof("Reclaimed runner %s", name)
+	return true, nil
+}
+
+func (s *Autoscaler) removeRunner(ctx context.Context, src Source, name string) error {
+	pat, err := s.readPat(ctx)
+	if err != nil {
+		return err
+	}
+	return s.removeRunnerWithPAT(ctx, src, name, pat)
+}
+
+// removeRunnerWithPAT deletes the runner's GitHub registration. GitHub answers 422
+// for a runner that is running a job and 204 for one that is removed or never
+// existed, so a 204 guarantees the runner can no longer be assigned a job.
+func (s *Autoscaler) removeRunnerWithPAT(ctx context.Context, src Source, name, pat string) error {
+	endpoint := runnersBaseFromJitURL(jitEndpoint(src))
+	var id int64
+	if s.store != nil {
+		r, err := s.store.Runner(ctx, name)
+		if err != nil {
+			return err
+		}
+		id = r.Record.RunnerID
+	}
+	if id == 0 {
+		runner, found, err := s.findRunner(ctx, endpoint, name, pat)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return nil
+		}
+		id = runner.ID
+	}
+	runnerURL := fmt.Sprintf("%s/%d", endpoint, id)
+	if err := s.githubDeferred(ctx, runnerURL); err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, "DELETE", runnerURL, nil)
+	if err != nil {
+		return err
+	}
+	githubAuthHeaders(req, pat)
+	resp, err := s.http().Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusNoContent:
+		return nil
+	case http.StatusUnprocessableEntity:
+		return errRunnerBusy
+	}
+	return s.githubFailure(ctx, runnerURL, resp)
+}
+
+type inventoryRunner struct {
+	ID     int64  `json:"id"`
+	Name   string `json:"name"`
+	Busy   bool   `json:"busy"`
+	Status string `json:"status"`
+}
+
+// findRunner pages the registration inventory for name. found is false only when
+// the full inventory was read and holds no runner by that name.
+func (s *Autoscaler) findRunner(ctx context.Context, endpoint, name, pat string) (inventoryRunner, bool, error) {
+	for page := 1; page <= 100; page++ {
+		var result struct {
+			Runners []inventoryRunner `json:"runners"`
+		}
+		if err := s.githubGet(ctx, pat, fmt.Sprintf("%s?per_page=100&page=%d", endpoint, page), &result); err != nil {
+			return inventoryRunner{}, false, err
+		}
+		for _, runner := range result.Runners {
+			if runner.Name == name {
+				return runner, true, nil
+			}
+		}
+		if len(result.Runners) < 100 {
+			return inventoryRunner{}, false, nil
+		}
+	}
+	return inventoryRunner{}, false, fmt.Errorf("runner registration inventory exceeds page bound")
+}
+
 // Registration is observed independently of the VM's originating demand.
 func (s *Autoscaler) runnerState(ctx context.Context, src Source, name string) (runnerRegistration, error) {
 	pat, err := s.readPat(ctx)
@@ -191,8 +320,7 @@ func (s *Autoscaler) runnerState(ctx context.Context, src Source, name string) (
 }
 
 func (s *Autoscaler) runnerStateWithPAT(ctx context.Context, src Source, name, pat string) (runnerRegistration, error) {
-	endpoint := jitEndpoint(src)
-	endpoint = strings.TrimSuffix(endpoint, "/generate-jitconfig")
+	endpoint := runnersBaseFromJitURL(jitEndpoint(src))
 	if s.store != nil {
 		r, err := s.store.Runner(ctx, name)
 		if err != nil {
@@ -210,31 +338,17 @@ func (s *Autoscaler) runnerStateWithPAT(ctx context.Context, src Source, name, p
 			}
 		}
 	}
-	for page := 1; page <= 100; page++ {
-		var result struct {
-			Runners []struct {
-				ID     int64  `json:"id"`
-				Name   string `json:"name"`
-				Busy   bool   `json:"busy"`
-				Status string `json:"status"`
-			} `json:"runners"`
-		}
-		if err := s.githubGet(ctx, pat, fmt.Sprintf("%s?per_page=100&page=%d", endpoint, page), &result); err != nil {
+	runner, found, err := s.findRunner(ctx, endpoint, name, pat)
+	if err != nil {
+		return runnerIdle, err
+	}
+	if !found {
+		return runnerGone, nil
+	}
+	if s.store != nil && runner.ID > 0 {
+		if err := s.store.RememberRunnerID(ctx, name, runner.ID); err != nil {
 			return runnerIdle, err
 		}
-		for _, runner := range result.Runners {
-			if runner.Name == name {
-				if s.store != nil && runner.ID > 0 {
-					if err := s.store.RememberRunnerID(ctx, name, runner.ID); err != nil {
-						return runnerIdle, err
-					}
-				}
-				return registrationState(runner.Status, runner.Busy), nil
-			}
-		}
-		if len(result.Runners) < 100 {
-			return runnerGone, nil
-		}
 	}
-	return runnerIdle, fmt.Errorf("runner registration inventory exceeds page bound")
+	return registrationState(runner.Status, runner.Busy), nil
 }
