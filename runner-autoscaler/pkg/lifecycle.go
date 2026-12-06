@@ -203,16 +203,21 @@ func (s *Autoscaler) processJob(ctx context.Context, src Source, job Job) error 
 			if e != nil {
 				return e
 			}
-			if registration == runnerGone || (r.Terminal && registration != runnerBusy) || (registration == runnerOffline && s.offlineExpired(r)) {
-				if e = s.DeleteInstance(ctx, r.VMName); e != nil {
+			if reason := s.reclaimReason(registration, r); reason != "" {
+				deleted, e := s.deregisterAndDelete(ctx, src, r.VMName, registration, reason, "job")
+				if e != nil {
 					return e
 				}
-				// Deletion must succeed before capacity can be released. A queued
-				// job remains due and receives replacement on the next dispatch.
-				return s.mutate(ctx, key, token, func(current *lifecycleRecord, f *fleetState) error {
-					releaseReservation(current, f)
-					return nil
-				})
+				if deleted {
+					// Deletion must succeed before capacity can be released. A queued
+					// job remains due and receives replacement on the next dispatch.
+					return s.mutate(ctx, key, token, func(current *lifecycleRecord, f *fleetState) error {
+						releaseReservation(current, f)
+						return nil
+					})
+				}
+				// GitHub refused: the runner took a job after the reading.
+				registration = runnerBusy
 			}
 			busy := registration == runnerBusy
 			if currentStatus != "queued" || busy {
@@ -557,22 +562,31 @@ func (s *Autoscaler) currentJobStatus(ctx context.Context, job Job) (string, err
 	}
 	return result.Status, nil
 }
+
+// githubDeferred returns a retryAtError while a durable GitHub backoff covers endpoint.
+func (s *Autoscaler) githubDeferred(ctx context.Context, endpoint string) error {
+	if s.store == nil {
+		return nil
+	}
+	for _, key := range []string{"github", githubEndpointKey(endpoint)} {
+		until, err := s.store.Backoff(ctx, key, time.Time{})
+		if err != nil {
+			return err
+		}
+		if until.After(time.Now()) {
+			return retryAtError{until, "GitHub request deferred by durable backoff"}
+		}
+	}
+	return nil
+}
 func (s *Autoscaler) githubGet(ctx context.Context, pat, endpoint string, result interface{}) error {
 	return s.githubGetWithRunner404(ctx, pat, endpoint, result, false)
 }
 
 // Only runner-by-ID lookups may defer classification of a 404 to inventory.
 func (s *Autoscaler) githubGetWithRunner404(ctx context.Context, pat, endpoint string, result interface{}, allowRunner404 bool) error {
-	if s.store != nil {
-		for _, key := range []string{"github", githubEndpointKey(endpoint)} {
-			until, err := s.store.Backoff(ctx, key, time.Time{})
-			if err != nil {
-				return err
-			}
-			if until.After(time.Now()) {
-				return retryAtError{until, "GitHub request deferred by durable backoff"}
-			}
-		}
+	if err := s.githubDeferred(ctx, endpoint); err != nil {
+		return err
 	}
 	req, err := http.NewRequestWithContext(ctx, "GET", endpoint, nil)
 	if err != nil {

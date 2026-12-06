@@ -1963,6 +1963,9 @@ type Autoscaler struct {
 	jitConfigFn     func(ctx context.Context, url string, runnerName string, runnerGroupId int64, labels []string) (string, error)
 	deleteRunnerFn  func(ctx context.Context, jitURL string, name string) error
 	instanceStateFn func(ctx context.Context, instanceName string) (bool, State, error)
+	// removeRunnerFn is the test seam for removing a runner's GitHub registration
+	// before its VM is deleted. nil in production.
+	removeRunnerFn func(ctx context.Context, src Source, name string) error
 	// operationLookupFn is a test seam for the zone-operation lookup behind
 	// resolveAttempt; it returns nil when no matching operation exists.
 	operationLookupFn func(ctx context.Context, r lifecycleRecord) (*computepb.Operation, error)

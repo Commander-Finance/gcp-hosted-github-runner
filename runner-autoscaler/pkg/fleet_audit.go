@@ -65,7 +65,18 @@ func (s *Autoscaler) reconcileRunnerRows(ctx context.Context, rows []runnerRecor
 			if err != nil {
 				return err
 			}
-			remove = registration == runnerGone || (r.Record.Terminal && registration != runnerBusy) || (registration == runnerOffline && s.offlineExpired(r.Record))
+			if reason := s.reclaimReason(registration, r.Record); reason != "" {
+				deleted, err := s.deregisterAndDelete(ctx, src, r.Name, registration, reason, "ledger")
+				if err != nil {
+					return err
+				}
+				if deleted {
+					found = false
+				} else {
+					// GitHub refused: the runner took a job after the reading.
+					registration = runnerBusy
+				}
+			}
 			available = registration == runnerIdle
 			if registration == runnerOffline {
 				next = time.Now().Add(2 * time.Minute)

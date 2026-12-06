@@ -134,6 +134,7 @@ func lifecycleTestScaler() (*Autoscaler, *memoryStore, Source, Job) {
 	s.tryInsertFn = func(context.Context, creationAttempt, string, []*computepb.Items) error { return nil }
 	s.queueFn = func(context.Context, string, string, interface{}, time.Duration) error { return nil }
 	s.runnerStateFn = func(context.Context, Source, string) (runnerRegistration, error) { return runnerIdle, nil }
+	s.removeRunnerFn = func(context.Context, Source, string) error { return nil }
 	return s, m, src, job
 }
 func TestConcurrentCreateLeaseAcrossWorkers(t *testing.T) {
